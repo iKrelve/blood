@@ -438,3 +438,59 @@ test "lint BareInterpAccess: open draft subjects with StrPush intrinsics keep fl
     assert interp_test_open_draft_count(src, 18)? == 0
     assert interp_test_open_draft_count(src, 19)? == 0
 }
+
+test "lint BareInterpAccess: raw-escaped fields (r#ident) and hash-tail symmetry (#5192)" {
+    let raw_only = "${INTERP_STD}namespace demo;\n@derive(Copy)\nstruct U { r#type: u64, r#self: u64, r#_foo: u64 }\nimpl std.Show for U { fn show(u: U, mut s: str) { () } }\nfn f_type(u: U) -> str { \"$$u.r#type\" }\nfn f_self(u: U) -> str { \"$$u.r#self\" }\nfn f_under(u: U) -> str { \"$$u.r#_foo\" }\nfn f_opt_out(u: U) -> str { \"$${u}.r#type\" }\nfn f_braced(u: U) -> str { \"$${u.r#type}\" }\n"
+    let r_type = interp_test_lint(raw_only, 10, LintConfig.empty())?
+    assert LintReport.count_rule(r_type, .BareInterpAccess) == 1
+    assert r_type.findings[0].message.contains("`$$u.r#type`")
+        && r_type.findings[0].message.contains("then `.r#type`")
+        && r_type.findings[0].message.contains("`$${u.r#type}`")
+    assert r_type.findings[0].suggestion is .Some(st) && st.contains("`$${u}.r#type`")
+    interp_test_assert_bare_site(interp_test_subject(raw_only, 10)?)
+
+    let r_self = interp_test_lint(raw_only, 11, LintConfig.empty())?
+    assert LintReport.count_rule(r_self, .BareInterpAccess) == 1
+    assert r_self.findings[0].message.contains("`$$u.r#self`") && r_self.findings[0].message.contains("`$${u.r#self}`")
+
+    let r_under = interp_test_lint(raw_only, 12, LintConfig.empty())?
+    assert LintReport.count_rule(r_under, .BareInterpAccess) == 1
+    assert r_under.findings[0].message.contains("`$$u.r#_foo`") && r_under.findings[0].message.contains("`$${u.r#_foo}`")
+
+    assert interp_test_count(raw_only, 13)? == 0
+    assert interp_test_count(raw_only, 14)? == 0
+
+    let both = "${INTERP_STD}namespace demo;\n@derive(Copy)\nstruct Color { r: u8, r#type: u8 }\nimpl std.Show for Color { fn show(c: Color, mut s: str) { () } }\nfn g_raw(c: Color) -> str { \"$$c.r#type\" }\nfn g_plain(c: Color) -> str { \"$$c.r\" }\nfn g_raw_r(c: Color) -> str { \"$$c.r#r\" }\n"
+    let b_raw = interp_test_lint(both, 10, LintConfig.empty())?
+    assert LintReport.count_rule(b_raw, .BareInterpAccess) == 1
+    assert b_raw.findings[0].message.contains("`$$c.r#type`")
+        && b_raw.findings[0].message.contains("`$${c.r#type}`")
+        && !b_raw.findings[0].message.contains("`$${c.r}`")
+
+    let b_plain = interp_test_lint(both, 11, LintConfig.empty())?
+    assert LintReport.count_rule(b_plain, .BareInterpAccess) == 1
+    assert b_plain.findings[0].message.contains("`$$c.r`") && b_plain.findings[0].message.contains("`$${c.r}`")
+
+    let b_raw_r = interp_test_lint(both, 12, LintConfig.empty())?
+    assert LintReport.count_rule(b_raw_r, .BareInterpAccess) == 1
+    assert b_raw_r.findings[0].message.contains("`$$c.r#r`") && b_raw_r.findings[0].message.contains("`$${c.r#r}`")
+
+    let rgb = "${INTERP_STD}namespace demo;\n@derive(Copy)\nstruct Rgb { r: u8, g: u8 }\nimpl std.Show for Rgb { fn show(c: Rgb, mut s: str) { () } }\nfn h_missing_raw(c: Rgb) -> str { \"$$c.r#not_a_field\" }\nfn h_r_digits(c: Rgb) -> str { \"$$c.r#123\" }\nfn h_g_digits(c: Rgb) -> str { \"$$c.g#123\" }\nfn h_r_tail(c: Rgb) -> str { \"$$c.r#\" }\nfn h_g_tail(c: Rgb) -> str { \"$$c.g#\" }\n"
+    assert interp_test_count(rgb, 10)? == 0
+
+    let r_dig = interp_test_lint(rgb, 11, LintConfig.empty())?
+    assert LintReport.count_rule(r_dig, .BareInterpAccess) == 1
+    assert r_dig.findings[0].message.contains("`$$c.r`") && r_dig.findings[0].message.contains("`$${c.r}`")
+
+    let g_dig = interp_test_lint(rgb, 12, LintConfig.empty())?
+    assert LintReport.count_rule(g_dig, .BareInterpAccess) == 1
+    assert g_dig.findings[0].message.contains("`$$c.g`") && g_dig.findings[0].message.contains("`$${c.g}`")
+
+    let r_tail = interp_test_lint(rgb, 13, LintConfig.empty())?
+    assert LintReport.count_rule(r_tail, .BareInterpAccess) == 1
+    assert r_tail.findings[0].message.contains("`$$c.r`") && r_tail.findings[0].message.contains("`$${c.r}`")
+
+    let g_tail = interp_test_lint(rgb, 14, LintConfig.empty())?
+    assert LintReport.count_rule(g_tail, .BareInterpAccess) == 1
+    assert g_tail.findings[0].message.contains("`$$c.g`") && g_tail.findings[0].message.contains("`$${c.g}`")
+}

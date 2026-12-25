@@ -17,7 +17,7 @@ priv struct InterpCandidate {
 /// Which access follows a bare interpolation hole.
 priv enum InterpAccess {
     Index,
-    Field { name: str }
+    Field { name: str, raw: bool }
 }
 
 priv fn interp_ident_start(b: u8) -> bool {
@@ -28,7 +28,7 @@ priv fn interp_ident_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_'
 }
 
-/// Classify the text after a hole as an index (`[`) or field access (`.ident`), else `None`.
+/// Classify the text after a hole as an index (`[`) or field access (`.ident` or `.r#ident`), else `None`.
 priv fn interp_tail_access(decoded: str) -> Option<InterpAccess> {
     if decoded.len() == 0 { return .None }
     let first = decoded.byte(0)
@@ -37,11 +37,16 @@ priv fn interp_tail_access(decoded: str) -> Option<InterpAccess> {
         return .Some(.Index)
     }
     if first != '.' || decoded.len() < 2 || !interp_ident_start(decoded.byte(1)) { return .None }
-    let end = loop (i: u64 = 2) {
+    let raw = decoded.len() >= 4
+        && decoded.byte(1) == 'r'
+        && decoded.byte(2) == '#'
+        && interp_ident_start(decoded.byte(3))
+    let start: u64 = if raw { 3 } else { 1 }
+    let end = loop (i: u64 = start + 1) {
         if i >= decoded.len() || !interp_ident_byte(decoded.byte(i)) { break i }
         continue(i + 1)
     }
-    .Some(.Field { name: decoded[1..end].clone() })
+    .Some(.Field { name: decoded[start..end].clone(), raw })
 }
 
 priv fn interp_expr_text(subject: LintSubject, e: std.meta.Expr) -> Option<str> {
@@ -136,7 +141,7 @@ priv fn interp_type_matches(subject: LintSubject, types: blood.Types, ty: blood.
         .Slice { .. } | .Array { .. } => access is .Index,
         .Named { slot, .. } => if slot.forwarded { false } else { match access {
             .Index => id_ty_is_std_vec(subject, types, blood.Ordinal.of(ki)),
-            .Field { name } => interp_named_struct_has_field(subject, slot, name),
+            .Field { name, .. } => interp_named_struct_has_field(subject, slot, name),
         } }
         _ => false
     }
@@ -186,10 +191,12 @@ priv fn interp_flag_field(
     c: InterpCandidate,
     disp: str,
     field: str,
+    raw: bool,
     mut out: LintReport,
 ) {
-    let msg = "`$$${disp}.${field}` prints all of `${disp}`, then `.${field}`: write `$${${disp}.${field}}`"
-    let help = "wrap the field access in braces, or use `$${${disp}}.${field}` to print `${disp}` followed by literal `.${field}`"
+    let pfx = if raw { "r#" } else { "" }
+    let msg = "`$$${disp}.${pfx}${field}` prints all of `${disp}`, then `.${pfx}${field}`: write `$${${disp}.${pfx}${field}}`"
+    let help = "wrap the field access in braces, or use `$${${disp}}.${pfx}${field}` to print `${disp}` followed by literal `.${pfx}${field}`"
     flag_finding(mut out, .BareInterpAccess, subject.def_name, .Expr { id: c.show_eid }, msg, help)
 }
 
@@ -254,7 +261,7 @@ priv fn check_bare_interp_access(subject: LintSubject, checked: blood.Checked, m
         let disp = pres.locals[slot.to_u64()]
         match c.access {
             .Index => interp_flag_index(subject, c, disp, mut out),
-            .Field { name } => interp_flag_field(subject, c, disp, name, mut out),
+            .Field { name, raw } => interp_flag_field(subject, c, disp, name, raw, mut out),
         }
     }
 }
