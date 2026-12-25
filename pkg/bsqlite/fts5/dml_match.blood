@@ -49,14 +49,22 @@ priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsT
     }
 }
 
-priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
+priv fn fts_build_doc_terms(
+    tok_cfg: FtsTokenizer,
+    rowid: i64,
+    vals: [OwnedVal],
+    unindexed: [bool],
+    ncols: u64,
+    mut terms: FtsTerms,
+    mut lens: Vec<u64>,
+) -> u64 fails { Error } {
     let occs: Vec<FtsDocTok> = []
     let retained: u64 = 0
     // Even a tokenless document changes the averages and must be flushed.
     let bytes: u64 = 1
     for ci in 0..ncols {
         let start = occs.len()
-        if ci < vals.len {
+        if ci < vals.len && !(ci < unindexed.len && unindexed[ci]) {
             match vals[ci] {
                 .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
                 .Null => (),
@@ -141,7 +149,7 @@ priv fn fts_insert_row(
         fail Error.Constraint
     }
     let lens: Vec<u64> = Vec.with_capacity(ncols)
-    let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+    let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ft.unindexed.view_of(), ncols, mut terms, mut lens)?
     if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
     avg.n_row += 1
     let ci: u64 = 0
@@ -233,7 +241,7 @@ priv fn fts_apply_insert(
                     }
                     let lens: Vec<u64> = Vec.with_capacity(ncols)
                     let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ft.unindexed.view_of(), ncols, mut terms, mut lens)?
                     let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
                     if avg.n_row < 1 { fail Error.Corrupt }
                     let ci: u64 = 0
@@ -308,7 +316,7 @@ priv fn fts_apply_delete(
             }
             let lens: Vec<u64> = Vec.with_capacity(ncols)
             let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-            let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
+            let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ft.unindexed.view_of(), ncols, mut terms, mut lens)?
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
             if avg.n_row < 1 { fail Error.Corrupt }
             let ci: u64 = 0

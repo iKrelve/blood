@@ -119,7 +119,7 @@ priv const FTS5_NOTES_SCHEMA_SQL: [str; 11] = [
     "PRAGMA user_version = 2",
 ]
 
-priv const FTS5_DDL_ERROR_CASES: [(str, Fts5ErrorKind); 18] = [
+priv const FTS5_DDL_ERROR_CASES: [(str, Fts5ErrorKind); 20] = [
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='trigram')", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='porter trigram')", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING rtree(id, x0, x1)", .Unsupported),
@@ -128,7 +128,9 @@ priv const FTS5_DDL_ERROR_CASES: [(str, Fts5ErrorKind); 18] = [
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='', contentless_delete=2)", .Sql),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='unicode61 remove_diacritics 3')", .Sql),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', prefix='2')", .Unsupported),
-    ("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED, content='t')", .Unsupported),
+    ("CREATE VIRTUAL TABLE vt USING fts5(x BOGUS, content='t')", .Unsupported),
+    ("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED UNINDEXED, content='t')", .Sql),
+    ("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED BOGUS, content='t')", .Sql),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', columnsize=0)", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', detail=none)", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', unknown_opt=1)", .Unsupported),
@@ -3232,5 +3234,133 @@ test "fts5: bidirectional stock sqlite3 interop for contentless_delete=1 and def
             assert_fts5_ids(mut db, "SELECT rowid FROM o WHERE o MATCH 'initial'", [], [1])?
         }
         assert_fts5_stock_eq(path_o, "PRAGMA integrity_check; INSERT INTO o(o) VALUES('integrity-check');", "ok")?
+    }
+}
+
+test "fts5: UNINDEXED columns across normal, external, contentless, contentless_delete and stock interop (#804)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-fts5-unindexed-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Default content-bearing tables: mixed UNINDEXED, lowercase/quoted option, column literally
+        //    named `unindexed`, zero-term row (text only in UNINDEXED column), and all-UNINDEXED table.
+        let path_a = "$dir/unindexed_a.db"
+        {
+            let db = Database.open_writer(path_a, dir)?
+            defer Database.close(move db)
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE docs USING fts5(session_id UNINDEXED, title, body, note unindexed, tag \"UNINDEXED\", tokenize='unicode61')")?
+            fts_t_exec(mut db, "INSERT INTO docs(rowid, session_id, title, body, note, tag) VALUES (1, 'ses_secret', 'alpha', 'one two', 'hidden_note', 'hidden_tag'), (2, 'ses_empty', '', '', 'only_unindexed', 'still_hidden')")?
+            assert_fts5_ids(mut db, "SELECT rowid FROM docs WHERE docs MATCH 'alpha'", [], [1])?
+            assert_fts5_ids(mut db, "SELECT rowid FROM docs WHERE body MATCH 'two'", [], [1])?
+            for term in ["ses_secret", "hidden_note", "hidden_tag", "only_unindexed", "still_hidden"] {
+                assert fts5_row_count(mut db, "SELECT rowid FROM docs WHERE docs MATCH '$term'")? == 0
+            }
+            assert fts5_row_count(mut db, "SELECT rowid FROM docs WHERE session_id MATCH 'ses_secret'")? == 0
+            assert fts5_row_count(mut db, "SELECT rowid FROM docs WHERE tag MATCH 'hidden_tag'")? == 0
+            assert fts_t_str_at(mut db, "SELECT session_id || '|' || note || '|' || tag FROM docs WHERE rowid = 1", 0, 0)? == "ses_secret|hidden_note|hidden_tag"
+            assert fts_t_str_at(mut db, "SELECT session_id || '|' || note FROM docs WHERE rowid = 2", 0, 0)? == "ses_empty|only_unindexed"
+            assert fts_t_str_at(mut db, "SELECT hex(sz) FROM docs_docsize WHERE id = 1", 0, 0)? == "0001020000"
+            assert fts_t_str_at(mut db, "SELECT hex(sz) FROM docs_docsize WHERE id = 2", 0, 0)? == "0000000000"
+
+            fts_t_exec(mut db, "DELETE FROM docs WHERE rowid = 2")?
+            assert fts5_row_count(mut db, "SELECT rowid FROM docs")? == 1
+            assert_fts5_ids(mut db, "SELECT rowid FROM docs WHERE docs MATCH 'alpha'", [], [1])?
+
+            // A column literally named `unindexed` without an option is indexed; with `UNINDEXED` it is not.
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE kw_idx USING fts5(unindexed, body)")?
+            fts_t_exec(mut db, "INSERT INTO kw_idx VALUES ('needle', 'hay')")?
+            assert_fts5_ids(mut db, "SELECT rowid FROM kw_idx WHERE kw_idx MATCH 'needle'", [], [1])?
+
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE kw_unidx USING fts5(unindexed UNINDEXED, body)")?
+            fts_t_exec(mut db, "INSERT INTO kw_unidx VALUES ('needle', 'hay')")?
+            assert fts5_row_count(mut db, "SELECT rowid FROM kw_unidx WHERE kw_unidx MATCH 'needle'")? == 0
+            assert_fts5_ids(mut db, "SELECT rowid FROM kw_unidx WHERE kw_unidx MATCH 'hay'", [], [1])?
+
+            // All-UNINDEXED table stores and retrieves rows without indexing any terms.
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE all_u USING fts5(a UNINDEXED, b UNINDEXED)")?
+            fts_t_exec(mut db, "INSERT INTO all_u VALUES ('foo', 'bar')")?
+            assert fts_t_str_at(mut db, "SELECT a || ':' || b FROM all_u WHERE rowid = 1", 0, 0)? == "foo:bar"
+            assert fts5_row_count(mut db, "SELECT rowid FROM all_u WHERE all_u MATCH 'foo'")? == 0
+            assert fts_t_str_at(mut db, "SELECT hex(sz) FROM all_u_docsize WHERE id = 1", 0, 0)? == "0000"
+
+            // 2. External content, contentless, and contentless_delete=1 tables with UNINDEXED columns.
+            fts_t_exec(mut db, "CREATE TABLE ext_base(id INTEGER PRIMARY KEY, tag TEXT, body TEXT); INSERT INTO ext_base VALUES (10, 'ext_hidden', 'ext_visible'), (11, 'ext_hidden2', 'ext_second')")?
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE ext_fts USING fts5(tag UNINDEXED, body, content='ext_base', content_rowid='id')")?
+            fts_t_exec(mut db, "INSERT INTO ext_fts(rowid, tag, body) VALUES (10, 'ext_hidden', 'ext_visible'), (11, 'ext_hidden2', 'ext_second')")?
+            assert_fts5_ids(mut db, "SELECT rowid FROM ext_fts WHERE ext_fts MATCH 'ext_visible'", [], [10])?
+            assert fts5_row_count(mut db, "SELECT rowid FROM ext_fts WHERE ext_fts MATCH 'ext_hidden'")? == 0
+            assert fts_t_str_at(mut db, "SELECT tag FROM ext_fts WHERE ext_fts MATCH 'ext_visible'", 0, 0)? == "ext_hidden"
+            fts_t_exec(mut db, "INSERT INTO ext_fts(ext_fts, rowid, tag, body) VALUES('delete', 11, 'ext_hidden2', 'ext_second'); DELETE FROM ext_base WHERE id = 11")?
+            assert fts5_row_count(mut db, "SELECT rowid FROM ext_fts WHERE ext_fts MATCH 'ext_second'")? == 0
+
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE cl_fts USING fts5(meta UNINDEXED, body, content='')")?
+            fts_t_exec(mut db, "INSERT INTO cl_fts(rowid, meta, body) VALUES (1, 'cl_secret', 'cl_keep'), (2, 'cl_secret2', 'cl_drop')")?
+            assert_fts5_ids(mut db, "SELECT rowid FROM cl_fts WHERE cl_fts MATCH 'cl_keep'", [], [1])?
+            assert fts5_row_count(mut db, "SELECT rowid FROM cl_fts WHERE cl_fts MATCH 'cl_secret'")? == 0
+            fts_t_exec(mut db, "INSERT INTO cl_fts(cl_fts, rowid, meta, body) VALUES('delete', 2, 'cl_secret2', 'cl_drop')")?
+            assert fts5_row_count(mut db, "SELECT rowid FROM cl_fts WHERE cl_fts MATCH 'cl_drop'")? == 0
+
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE cd_fts USING fts5(meta UNINDEXED, body, content='', contentless_delete=1)")?
+            fts_t_exec(mut db, "INSERT INTO cd_fts(rowid, meta, body) VALUES (1, 'cd_secret', 'cd_keep'), (2, 'cd_secret2', 'cd_drop')")?
+            assert_fts5_ids(mut db, "SELECT rowid FROM cd_fts WHERE cd_fts MATCH 'cd_keep'", [], [1])?
+            assert fts5_row_count(mut db, "SELECT rowid FROM cd_fts WHERE cd_fts MATCH 'cd_secret'")? == 0
+            fts_t_exec(mut db, "DELETE FROM cd_fts WHERE rowid = 2")?
+            assert fts5_row_count(mut db, "SELECT rowid FROM cd_fts WHERE cd_fts MATCH 'cd_drop'")? == 0
+        }
+
+        // Reopen cleanly in bsqlite to confirm persisted DDL preserves UNINDEXED flags.
+        {
+            let db = Database.open(path_a)?
+            defer Database.close(move db)
+            assert_fts5_ids(mut db, "SELECT rowid FROM docs WHERE docs MATCH 'alpha'", [], [1])?
+            assert fts5_row_count(mut db, "SELECT rowid FROM docs WHERE docs MATCH 'ses_secret'")? == 0
+        }
+
+        if fts_t_has_stock_fts5() {
+            assert_fts5_stock_eq(
+                path_a,
+                "PRAGMA integrity_check; INSERT INTO docs(docs, rank) VALUES('integrity-check', 1); INSERT INTO kw_idx(kw_idx, rank) VALUES('integrity-check', 1); INSERT INTO kw_unidx(kw_unidx, rank) VALUES('integrity-check', 1); INSERT INTO all_u(all_u, rank) VALUES('integrity-check', 1); INSERT INTO ext_fts(ext_fts, rank) VALUES('integrity-check', 1); INSERT INTO cl_fts(cl_fts) VALUES('integrity-check');",
+                "ok",
+            )?
+            if (try b8_stock(":memory:", "CREATE VIRTUAL TABLE _t USING fts5(x, content='', contentless_delete=1);")) is .Ok {
+                assert_fts5_stock_eq(path_a, "INSERT INTO cd_fts(cd_fts) VALUES('integrity-check');", "")?
+            }
+
+            // 3. Stock SQLite -> bsqlite interop (repro from #804 comment): a DB created by stock
+            //    sqlite3 with an UNINDEXED FTS5 column opens read-only and read-write, allows reads/
+            //    MATCH/writes/DELETE on both the FTS5 table and unrelated tables, and stays valid.
+            let path_s = "$dir/unindexed_stock.db"
+            let _ = b8_stock(
+                path_s,
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); CREATE VIRTUAL TABLE search USING fts5(body, tag UNINDEXED); INSERT INTO search VALUES ('hello world', 'greeting');",
+            )?
+            {
+                let ro = Database.open(path_s)?
+                defer Database.close(move ro)
+                assert fts_t_str_at(mut ro, "SELECT body || '|' || tag FROM search", 0, 0)? == "hello world|greeting"
+                assert_fts5_ids(mut ro, "SELECT rowid FROM search WHERE search MATCH 'hello'", [], [1])?
+                assert fts5_row_count(mut ro, "SELECT rowid FROM search WHERE search MATCH 'greeting'")? == 0
+            }
+            {
+                let rw = Database.open_writer(path_s, dir)?
+                defer Database.close(move rw)
+                fts_t_exec(mut rw, "INSERT INTO notes VALUES (1, 'unrelated table')")?
+                fts_t_exec(mut rw, "INSERT INTO search VALUES ('goodbye moon', 'farewell')")?
+                assert_fts5_ids(mut rw, "SELECT rowid FROM search WHERE search MATCH 'moon'", [], [2])?
+                assert fts5_row_count(mut rw, "SELECT rowid FROM search WHERE search MATCH 'farewell'")? == 0
+                fts_t_exec(mut rw, "DELETE FROM search WHERE rowid = 1")?
+                assert fts5_row_count(mut rw, "SELECT rowid FROM search WHERE search MATCH 'hello'")? == 0
+            }
+            assert_fts5_stock_eq(path_s, "PRAGMA integrity_check; INSERT INTO search(search, rank) VALUES('integrity-check', 1);", "ok")?
+            assert_fts5_stock_eq(path_s, "SELECT body || '|' || tag FROM search;", "goodbye moon|farewell")?
+
+            {
+                let rw2 = Database.open_writer(path_s, dir)?
+                defer Database.close(move rw2)
+                fts_t_exec(mut rw2, "DROP TABLE search")?
+            }
+            assert_fts5_stock_eq(path_s, "PRAGMA integrity_check; SELECT body FROM notes;", "ok\nunrelated table")?
+        }
     }
 }
