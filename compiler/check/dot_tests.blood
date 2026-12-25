@@ -1047,3 +1047,61 @@ test "dot open-head matcher, helper bounds/markers, and bytes pruning stay exact
     assert e_mv.len() == 2 && dot_pick(e_mv, "go", HeadKey.Param { index: 0u32 }) is DotPick.Ambiguous
     assert bs.b.g.types.nodes.len() == bt_n && bs.impl_lookups.len() == bl_n && bs.b.g.evidence.len() == be_n
 }
+
+priv fn dt_dot_call_word(src: str) -> str fails { blood.Unsupported, std.Malformed, blood.codec.Unsupported } {
+    try {
+        let _ = seal_check_last(src)?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 1 && diags[0].code is blood.Code.DotCall && diags[0].args.len() >= 1 {
+                match diags[0].args[0] {
+                    blood.DiagArg.Word { text } => text.clone()
+                    _ => "dot_call_no_word"
+                }
+            } else {
+                "other_rejected"
+            }
+        }
+        _ => ?
+    }
+}
+
+test "invalid .clone and .copy calls report Code.DotCall instead of Malformed (#5338)" {
+    let hdr = "namespace probe;\npub struct P { pub x: u64 }\npub struct Boxed<T> { pub v: T }\n"
+
+    // Positive controls still pass.
+    let _ = seal_check_last("${hdr}pub fn ok_clone(p: P) -> P { p.clone() }")?
+    let _ = seal_check_last("${hdr}pub fn ok_prim(x: u64) -> u64 { x.clone() }")?
+
+    // Extra arguments on value or primitive receivers report `Code.DotCall`, never `Malformed`.
+    let extra_struct = dt_dot_call_word("${hdr}pub fn bad(p: P) -> P { p.clone(1u64) }")?
+    assert extra_struct.contains("takes no arguments") && extra_struct.contains("x.clone()")
+
+    let extra_prim = dt_dot_call_word("${hdr}pub fn bad(x: u64) -> u64 { x.clone(1u64) }")?
+    assert extra_prim.contains("takes no arguments") && extra_prim.contains("x.clone()")
+
+    // Explicit type arguments report `Code.DotCall`, never `Malformed`.
+    let type_arg = dt_dot_call_word("${hdr}pub fn bad(p: P) -> P { p.clone<u64>() }")?
+    assert type_arg.contains("takes no type arguments") && type_arg.contains("x.clone()")
+
+    // Type-qualified calls (`P.clone(p)`, `Boxed.clone(b)`, `P.clone()`) report `Code.DotCall`, never `Malformed`.
+    let ufcs_struct = dt_dot_call_word("${hdr}pub fn bad(p: P) -> P { P.clone(p) }")?
+    assert ufcs_struct.contains("not a type function") && ufcs_struct.contains("x.clone()")
+
+    let ufcs_generic = dt_dot_call_word("${hdr}pub fn bad(b: Boxed<u64>) -> Boxed<u64> { Boxed.clone(b) }")?
+    assert ufcs_generic.contains("not a type function") && ufcs_generic.contains("x.clone()")
+
+    let type_zero = dt_dot_call_word("${hdr}pub fn bad() -> P { P.clone() }")?
+    assert type_zero.contains("not a type function") && type_zero.contains("x.clone()")
+
+    // Retired `.copy` variants (`P.copy(p)`, `p.copy(1u64)`, `p.copy<u64>()`) report `COPY_RETIRED` under `Code.DotCall`.
+    for copy_fn in [
+        "pub fn bad(p: P) -> P { P.copy(p) }",
+        "pub fn bad(p: P) -> P { p.copy(1u64) }",
+        "pub fn bad(p: P) -> P { p.copy<u64>() }",
+    ] {
+        let msg = dt_dot_call_word("${hdr}${copy_fn}")?
+        assert msg.contains("is retired") && msg.contains(".clone()")
+    }
+}

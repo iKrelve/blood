@@ -182,10 +182,20 @@ pub fn copy_param_slice(s: State, n: u32) -> Option<blood.cfg.OpId> {
 /// own what a view looks at (`dot_view_elem`).
 pub fn copy_call(env: Env, mut s: State, r: Request, word: str, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
-    if type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read) {
-        fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: word.clone() }])
-    }
     if word == "copy" { fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: COPY_RETIRED }]) }
+    if args.len() != 0 && args[0].value.id < env.d.exprs.len() && type_receiver(env, args[0].value, word, at)? is Option.Some {
+        fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "`.$word()` is a builtin method on a value, not a type function: write `x.$word()`" }])
+    }
+    if type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read) {
+        let msg = if type_args.len() != 0 {
+            "`.$word()` takes no type arguments: write `x.$word()`"
+        } else if args.len() != 1 {
+            "`.$word()` takes no arguments: write `x.$word()`"
+        } else {
+            "`.$word()` borrows its receiver: write `x.$word()`"
+        }
+        fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: msg }])
+    }
     if has_open_dot(env.open, r.expr.id.to_u32()) { seal_patch(mut s, SealPatch.DotCopy { expr: r.expr.id.to_u32(), member: word.clone() }) }
     let rr = cover_operand(env, r, args[0].value, r.ctx.elab)?
     let n = expr(env, mut s, rr)?
